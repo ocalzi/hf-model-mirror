@@ -1,0 +1,15 @@
+# Models mirrored from HuggingFace into Harbor.
+# After the first successful mirror, pin `revision` to a commit SHA so the
+# artifact is reproducible.
+models:
+  - id: google/gemma-4-31B
+    revision: main
+    tag: gemma-4-31b
+    license: gemma
+    gated: true
+
+  - id: Qwen/Qwen3-Embedding-8B
+    revision: main
+    tag: qwen3-embedding-8b
+    license: apache-2.0
+    gated: false

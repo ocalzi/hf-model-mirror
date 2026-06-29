@@ -1,0 +1,168 @@
+# hf-model-mirror — GitHub Actions pipeline.
+#
+# Three jobs:
+#   * validate         — runs on PR + push to main; sanity-check models.yaml.
+#   * mirror-single    — workflow_dispatch; mirror one model (manual entry).
+#   * mirror-all       — schedule + workflow_dispatch; matrix over models.yaml.
+#
+# Signing is gated on `SIGN_ENABLED` (repo variable). Off by default — flip to
+# `true` once Sigstore is reachable.
+
+name: hf-model-mirror
+
+on:
+  pull_request:
+    paths:
+      - "models.yaml"
+      - "scripts/**"
+      - ".github/workflows/**"
+  push:
+    branches: [main]
+    paths:
+      - "models.yaml"
+      - "scripts/**"
+  schedule:
+    # Weekly refresh — Sunday 03:17 UTC. Avoid top-of-hour to dodge the HF
+    # rate-limit spike everyone else schedules at :00.
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      model_id:
+        description: "HF model id (org/repo). Blank = mirror every entry in models.yaml."
+        required: false
+      revision:
+        description: "Git revision (commit SHA or branch). Default: main."
+        required: false
+        default: "main"
+      target_tag:
+        description: "Harbor repo name to push to."
+        required: false
+      license:
+        description: "SPDX or upstream license name."
+        required: false
+      gated:
+        description: "true if HF_TOKEN required."
+        required: false
+        default: "false"
+
+env:
+  ORAS_VERSION: "1.2.2"
+  HF_HUB_VERSION: "0.27.0"
+  YQ_VERSION: "4.44.3"
+  COSIGN_VERSION: "2.4.1"
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install yq
+        run: |
+          curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64" \
+            -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq
+      - run: ./scripts/validate.sh models.yaml
+
+  generate-matrix:
+    name: generate-matrix
+    needs: validate
+    if: >
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.model_id)
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install yq
+        run: |
+          curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64" \
+            -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq
+      - id: gen
+        run: |
+          matrix=$(./scripts/gen-matrix.sh models.yaml | jq -c '.')
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+          echo "${matrix}" | jq .
+
+  mirror-single:
+    name: mirror (${{ inputs.target_tag }})
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && inputs.model_id
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # cosign keyless via Sigstore Fulcio
+      contents: read
+    env:
+      SIGN_ENABLED: ${{ vars.SIGN_ENABLED || 'false' }}
+      HARBOR_HOST: ${{ secrets.HARBOR_HOST }}
+      HARBOR_PROJECT: ${{ secrets.HARBOR_PROJECT }}
+      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      MODEL_ID: ${{ inputs.model_id }}
+      REVISION: ${{ inputs.revision }}
+      TARGET_TAG: ${{ inputs.target_tag }}
+      LICENSE: ${{ inputs.license }}
+      GATED: ${{ inputs.gated }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tooling
+        run: |
+          set -e
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin oras
+          curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64" \
+            -o /tmp/yq && sudo install -m0755 /tmp/yq /usr/local/bin/yq
+          pip install --quiet "huggingface_hub==${HF_HUB_VERSION}"
+      - name: Fetch
+        run: ./scripts/fetch.sh "$MODEL_ID" "$REVISION" ./model "$GATED"
+      - name: Login + push to Harbor
+        run: |
+          echo "$HARBOR_PASSWORD" | oras login "$HARBOR_HOST" --username "$HARBOR_USERNAME" --password-stdin
+          ./scripts/push.sh "$HARBOR_HOST" "$HARBOR_PROJECT" "$TARGET_TAG" "$MODEL_ID" "$REVISION" "$LICENSE" ./model
+      - name: Sign (optional)
+        if: env.SIGN_ENABLED == 'true'
+        env:
+          SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
+        run: ./scripts/sign.sh "$HARBOR_HOST" "$HARBOR_PROJECT" "$TARGET_TAG" "$REVISION"
+
+  mirror-all:
+    name: mirror (${{ matrix.tag }})
+    needs: generate-matrix
+    if: needs.generate-matrix.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2  # respect HF rate limits — sequentialish on small fleets
+      matrix: ${{ fromJSON(needs.generate-matrix.outputs.matrix) }}
+    env:
+      SIGN_ENABLED: ${{ vars.SIGN_ENABLED || 'false' }}
+      HARBOR_HOST: ${{ secrets.HARBOR_HOST }}
+      HARBOR_PROJECT: ${{ secrets.HARBOR_PROJECT }}
+      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tooling
+        run: |
+          set -e
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin oras
+          curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64" \
+            -o /tmp/yq && sudo install -m0755 /tmp/yq /usr/local/bin/yq
+          pip install --quiet "huggingface_hub==${HF_HUB_VERSION}"
+      - name: Fetch
+        run: ./scripts/fetch.sh "${{ matrix.id }}" "${{ matrix.revision }}" ./model "${{ matrix.gated }}"
+      - name: Login + push to Harbor
+        run: |
+          echo "$HARBOR_PASSWORD" | oras login "$HARBOR_HOST" --username "$HARBOR_USERNAME" --password-stdin
+          ./scripts/push.sh "$HARBOR_HOST" "$HARBOR_PROJECT" "${{ matrix.tag }}" "${{ matrix.id }}" "${{ matrix.revision }}" "${{ matrix.license }}" ./model
+      - name: Sign (optional)
+        if: env.SIGN_ENABLED == 'true'
+        env:
+          SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
+        run: ./scripts/sign.sh "$HARBOR_HOST" "$HARBOR_PROJECT" "${{ matrix.tag }}" "${{ matrix.revision }}"

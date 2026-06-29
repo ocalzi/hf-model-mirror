@@ -1,0 +1,64 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+venv/
+
+# Data directories (new structure)
+data/input/*
+data/output/*
+data/archive/*
+!data/input/.gitkeep
+!data/output/.gitkeep
+!data/archive/.gitkeep
+!data/archive/input/.gitkeep
+!data/archive/output/.gitkeep
+
+# Data directories (old structure - still supported)
+input/
+input_*/
+output/
+output_*/
+!input/.gitkeep
+!output/.gitkeep
+
+# Logs and runtime
+*.log
+*.pid
+
+# Environment and config
+.env
+.env.backup*
+.env.recommended
+
+# IDE
+.vscode/
+.idea/
+*.sublime-*
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Temporary files
+.DS_Store
+*.swp
+*.swo
+*~
+.tmp/
+
+# Neo4j data (if running locally)
+neo4j/data/
+neo4j/logs/
+
+# Agent output files
+src/agent_PBS/output_pbs/
+src/agent_PBS/plot/*.html
